@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Live TV: "10 seconds back" on a channel without a local buffer now plays the archive from the right moment on providers with a "shift" archive (`?utc=`). Before, the show was opened at its start and the player then jumped to the offset, which these servers cannot do (their archive is a short moving window, like live): playback hung on "Connection stalled – retrying" and ended on the live picture. The start time now goes into the archive address instead. Seeking inside a show from such an archive (Left/Right, fast forward/rewind keys, digit keys, the timeline) now reopens the archive at the target time, and the timeline shows the position in the show instead of the server's short window. Xtream and Flussonic archives are unchanged (T-400). Old behaviour reproduced on an Android TV 14 emulator; the fixed build is not device tested yet
 - Live TV (HLS): channels whose stream has no IDR frames (common for broadcast channels relayed by IPTV providers) now start playing. Before, the picture never appeared, "Connection stalled – retrying" repeated and the channel finally showed "This channel no longer exists at the provider". The player now also accepts I-frames that are not IDR frames as a starting point. Other streams start as before (T-109, B-046). Device tested on NVIDIA SHIELD (Android 11) and an Android TV 14 emulator
 
 ## 1.5.5 (versionCode 21)

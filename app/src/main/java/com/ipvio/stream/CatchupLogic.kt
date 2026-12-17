@@ -135,6 +135,41 @@ object CatchupLogic {
         }
     }
 
+    /**
+     * T-400: archive kinds whose stream starts at the requested `utc` and has no fixed end. Such servers (e.g. antifriz,
+     * Flussonic behind `?utc=`) answer with a short window of a few segments that moves on in real time, without
+     * `#EXT-X-ENDLIST`, so the player treats it as live and cannot seek inside the show.
+     */
+    fun startsAtUtc(info: CatchupInfo, live: String): Boolean = when (info.mode) {
+        SHIFT, APPEND -> true
+        DEFAULT -> info.source.isEmpty() && xtreamLive(live) == null
+        else -> false
+    }
+
+    /** Address of the show from [offsetSec] into it, and where the player starts in that address (ms). */
+    class Start(val url: String, val playerMs: Long)
+
+    /**
+     * T-400: play the show from [offsetSec] into it. For [startsAtUtc] kinds the offset goes into the address (the stream
+     * cannot be sought); for the others (Xtream timeshift, Flussonic ranges: a closed recording) the player jumps to it.
+     */
+    fun startAt(info: CatchupInfo, live: String, start: Long, end: Long, now: Long, zone: TimeZone, offsetSec: Long): Start? {
+        val off = offsetSec.coerceIn(0L, (end - start).coerceAtLeast(0L))
+        if (off > 0 && startsAtUtc(info, live)) return url(info, live, start + off, end, now, zone)?.let { Start(it, 0L) }
+        return url(info, live, start, end, now, zone)?.let { Start(it, off * 1000L) }
+    }
+
+    /**
+     * T-400: position (ms) inside the show of a [startsAtUtc] archive. The player only knows its short moving window, so the
+     * stream's wall clock is used when it has one ([windowStartMs] from `EXT-X-PROGRAM-DATE-TIME`, otherwise <= 0); without it
+     * the position counts from the offset that went into the address ([baseMs]).
+     */
+    fun showPosMs(showStartSec: Long, showEndSec: Long, windowStartMs: Long, posMs: Long, baseMs: Long): Long {
+        val p = posMs.coerceAtLeast(0L)
+        val raw = if (windowStartMs > 0) windowStartMs + p - showStartSec * 1000L else baseMs + p
+        return raw.coerceIn(0L, ((showEndSec - showStartSec) * 1000L).coerceAtLeast(0L))
+    }
+
     private fun shift(live: String, start: Long, now: Long): String =
         live + (if (live.contains('?')) "&" else "?") + "utc=$start&lutc=$now"
 

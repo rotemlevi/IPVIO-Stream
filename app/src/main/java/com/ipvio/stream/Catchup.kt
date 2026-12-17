@@ -62,6 +62,19 @@ object Catchup {
         return CatchupLogic.url(i, item.url, e.start, e.end, now, zoneFor(item.url))
     }
 
+    /** T-400: address and player start for the show from [offsetSec] into it, null = not possible. */
+    fun startAt(item: Item, e: EpgEntry, offsetSec: Long, now: Long = System.currentTimeMillis() / 1000): CatchupLogic.Start? {
+        val i = of(item) ?: return null
+        if (!CatchupLogic.canPlay(i, e.start, e.end, now)) return null
+        return CatchupLogic.startAt(i, item.url, e.start, e.end, now, zoneFor(item.url), offsetSec)
+    }
+
+    /** T-400: true when the archive of [item] cannot be sought in the player (a seek has to reopen the address). */
+    fun seeksByAddress(item: Item?): Boolean {
+        val i = of(item) ?: return false
+        return CatchupLogic.startsAtUtc(i, item!!.url)
+    }
+
     fun file(c: Context, url: String) = File(c.filesDir, "pl_" + url.trim().hashCode() + ".cu")
 
     private fun read(c: Context, url: String): Saved {

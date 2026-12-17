@@ -302,6 +302,26 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
     val step = AppSettings.seekStep * 1000L
     val firstFocus = if (cur.live) liveFirst else playBtn
 
+    // T-400: an archive of the "shift" kind is a short moving window the player cannot seek in. Position and duration are
+    // then counted in show time, and a seek reopens the archive address at the target (see seekPos).
+    var archBaseMs by remember { mutableLongStateOf(0L) }
+    val archByAddr = cur.archive != null && Catchup.seeksByAddress(curItem)
+    val tlWindow = remember { androidx.media3.common.Timeline.Window() }
+    fun playPos(): Long {
+        val a = cur.archive
+        if (!archByAddr || a == null) return player.currentPosition
+        val tl = player.currentTimeline
+        val ws = if (tl.isEmpty) 0L else tl.getWindow(player.currentMediaItemIndex, tlWindow).windowStartTimeMs
+        return CatchupLogic.showPosMs(a.prog.start, a.prog.end, ws, player.currentPosition, archBaseMs)
+    }
+    fun playDur(): Long {
+        val a = cur.archive
+        return if (archByAddr && a != null) (a.prog.end - a.prog.start) * 1000L else player.duration
+    }
+    val playPosNow by rememberUpdatedState({ playPos() })
+    val playDurNow by rememberUpdatedState({ playDur() })
+    val archByAddrNow by rememberUpdatedState(archByAddr)
+
     // Series: episode list for previous/next episode and the episode menu
     val epList = remember(seriesItem) {
         if (seriesItem != null && seriesItem.kind == Kind.SERIES) seriesItem.episodes.sortedWith(compareBy({ it.season }, { it.num }))
@@ -335,8 +355,8 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
     // Several jumps are collected and executed only after a short pause.
     // fromBar = true: control bar disappears immediately, only the seek display and a thin timeline remain.
     fun stepSeek(d: Int, amount: Long = step, fromBar: Boolean = true) {
-        val dd = player.duration
-        val base = if (scrubTarget >= 0) scrubTarget else player.currentPosition
+        val dd = playDur()
+        val base = if (scrubTarget >= 0) scrubTarget else playPos()
         if (scrubTarget < 0) scrubStart = base
         var t = (base + d * amount).coerceAtLeast(0L)
         if (dd > 0) t = t.coerceAtMost((dd - 1000).coerceAtLeast(0L))
@@ -617,18 +637,29 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
     val archNext = cur.archive?.let { a -> CatchupLogic.neighbour(archProg, a.prog.start, 1)?.takeIf { Catchup.canPlay(curItem, it, archNow) } }
 
     /** Play a show from the channel's archive [ch] (including the running one from the beginning). */
-    fun playArchive(ch: Item, e: EpgEntry, startMs: Long = 0L) {
-        val url = Catchup.urlFor(ch, e)
-        if (url == null) { flash = Flash(null, "Nicht im Archiv verfügbar"); return }
+    fun playArchive(ch: Item, e: EpgEntry, startMs: Long = 0L, seek: Boolean = false) {
+        // T-400: "shift" archives are a sliding window from utc that cannot be sought, so the offset goes into the address there
+        val at = Catchup.startAt(ch, e, startMs / 1000)
+        if (at == null) { flash = Flash(null, "Nicht im Archiv verfügbar"); return }
         if (cur.live && cur.itemId != ch.id) lastChId = cur.itemId
         scrubTarget = -1L
-        cur = PlayReq(e.title, url, ch.id, false, startMs, archive = ArchiveRef(ch.id, ch.title, e))
+        // Offset that went into the address (0 when the player jumps itself): the base of the show position
+        archBaseMs = (startMs / 1000 * 1000 - at.playerMs).coerceAtLeast(0L)
+        cur = PlayReq(e.title, at.url, ch.id, false, at.playerMs, archive = ArchiveRef(ch.id, ch.title, e))
+        if (seek) return   // T-400: a seek inside the show keeps the screen as it is
         showGuide = false
         showChannels = false
         showCats = false
         panel = Panel.NONE; panelParent = Panel.NONE
         controls = false
         flash = Flash(null, dayLabel(e.start) + "  " + hhmm(e.start))
+    }
+
+    /** T-400: seek to [t] ms. In a "shift" archive [t] is show time and the archive is reopened there. */
+    fun seekPos(t: Long) {
+        val a = cur.archive
+        val ch = curItem
+        if (archByAddr && a != null && ch != null) playArchive(ch, a.prog, t, seek = true) else player.seekTo(t)
     }
 
     /**
@@ -948,9 +979,11 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
     LaunchedEffect(Unit) {
         while (true) {
             if (!cur.live) {
-                pos = player.currentPosition
-                dur = player.duration.coerceAtLeast(0)
-                buffered = player.bufferedPosition
+                // T-400: show time in a "shift" archive (the player only knows its short window). This effect runs once,
+                // so it reads the current item through rememberUpdatedState.
+                pos = playPosNow()
+                dur = playDurNow().coerceAtLeast(0)
+                buffered = if (archByAddrNow) pos else player.bufferedPosition
                 // Some servers never report the end: move to the next episode myself shortly before the end
                 if (!cur.live && cur.archive == null && hasNext && AppSettings.autoNext && !nextDismissed && dur > 0 && dur - pos in 0..700L && player.isPlaying) onEnded()
             }
@@ -961,7 +994,7 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
         if (scrubTarget >= 0) {
             delay(450)
             val t = scrubTarget
-            if (t >= 0) { player.seekTo(t); pos = t }
+            if (t >= 0) { seekPos(t); pos = t }
             scrubTarget = -1L
             turbo = 0
         }
@@ -1144,10 +1177,10 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
                         else if (digitBuf.length < 4) { digitBuf += d }
                         true
                     }
-                    !cur.live && !controls && panel == Panel.NONE && !showChannels && !showGuide && digitOf(k) >= 0 && player.duration > 0 -> {
+                    !cur.live && !controls && panel == Panel.NONE && !showChannels && !showGuide && digitOf(k) >= 0 && playDur() > 0 -> {
                         // Digit key jumps to 0–90 % of the movie
                         val n = digitOf(k)
-                        player.seekTo(player.duration * n / 10)
+                        seekPos(playDur() * n / 10)
                         flash = Flash(null, (n * 10).toString() + " %")
                         ping()
                         true
@@ -1166,7 +1199,7 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
                             // instead of pausing (that happened because one wants to "confirm" the seek).
                             else if (scrubTarget >= 0) {
                                 val t = scrubTarget
-                                player.seekTo(t); pos = t
+                                seekPos(t); pos = t
                                 scrubTarget = -1L; turbo = 0
                                 player.play()
                                 true
@@ -1593,8 +1626,8 @@ fun PlayerScreen(req: PlayReq, zapList: List<Item>, liveAll: List<Item>, seriesI
                             onSeekKey = { stepSeek(it) },
                             onRepeat = { repeatSeek(it) },
                             onTouchSeek = { x, w ->
-                                val t = TapSeekLogic.target(x, w, player.duration)
-                                if (t >= 0) { player.seekTo(t); pos = t; scrubTarget = -1L; turbo = 0; ping() }
+                                val t = TapSeekLogic.target(x, w, playDur())
+                                if (t >= 0) { seekPos(t); pos = t; scrubTarget = -1L; turbo = 0; ping() }
                             }
                         )
                         PTimeRow(posNow, durNow)
